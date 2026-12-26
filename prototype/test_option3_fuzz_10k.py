@@ -87,7 +87,7 @@ class BucketModel:
     def allow(self, t, cost=1.0):
         self._refill(t)
         if self.tokens >= cost - 1e-9:
-            self.tokens = max(0.0, self.tokens - cost)
+            self.tokens = self.tokens - cost  # epsilon debt carried
             return True
         return False
 
@@ -99,11 +99,14 @@ class BucketModel:
 class GCRAModel:
     """Reference GCRA: TAT state, skew clamp, burst tolerance tau."""
 
-    def __init__(self, rate, burst):
+    def __init__(self, rate, burst, start=float("-inf")):
         self.interval = 1.0 / rate
         self.tau = (burst - 1) * self.interval
         self.tat = None
-        self.last_seen = float("-inf")
+        # Skew clamp runs from construction (like TokenBucket): a
+        # clock that drops after construction and returns must not
+        # grant a second burst.
+        self.last_seen = start
 
     def allow(self, t):
         now = max(t, self.last_seen)
@@ -117,7 +120,13 @@ class GCRAModel:
     def retry_after(self, t):
         if self.tat is None:
             return 0.0
-        return max(0.0, (self.tat - self.tau) - max(t, self.last_seen))
+        # Skew-inclusive hint: seconds the *raw* clock must advance
+        # before admission, so a backwards-stepped clock's hint
+        # includes the skew (0 if admission already succeeds via
+        # the clamp). Matches _skew_adjusted_hint in rate_limiter.
+        if self.tat - self.tau <= max(t, self.last_seen):
+            return 0.0
+        return (self.tat - self.tau) - t
 
 
 class SlidingModel:
@@ -182,7 +191,7 @@ def token_bucket_case(i):
                 got = b.allow()
                 tc.assertEqual(got, model.allow(t), f"t={t}")
                 admitted += got
-                tc.assertGreaterEqual(b.tokens, 0.0)
+                tc.assertGreaterEqual(b.tokens, -1e-9)  # epsilon debt bound
                 tc.assertLessEqual(b.tokens, burst)
                 tc.assertAlmostEqual(b.tokens, model.balance(t), places=9)
             # Global bound: never more than burst + rate * elapsed.
@@ -401,7 +410,7 @@ def gcra_case(i):
             start = rng.choice([-50.0, 0.0, 1000.0])
             clock = FakeClock(start)
             g = GCRALimiter(rate, burst, clock=clock)
-            model = GCRAModel(rate, burst)
+            model = GCRAModel(rate, burst, start=start)
             t, admitted, max_t = start, 0, start
             for _ in range(rng.randint(10, 100)):
                 t += rng.choice([0, interval / 4, interval / 2, interval,
@@ -424,7 +433,11 @@ def gcra_case(i):
             for backwards in [start - 1, -10_000.0, start - interval / 2]:
                 clock.t = backwards
                 tc.assertFalse(g.allow())
-                tc.assertLessEqual(g.retry_after(), interval + 1e-9)
+                # Hint is skew-inclusive: raw clock must advance to
+                # start + interval before admission.
+                tc.assertAlmostEqual(
+                    g.retry_after(), (start + interval) - backwards,
+                    places=6)
             clock.t = start
             tc.assertFalse(g.allow())
             clock.t = start + interval
@@ -700,7 +713,9 @@ def leased_case(i):
             tc.assertEqual(r.stranded, 0)  # demand is a chunk multiple
             tc.assertEqual(r.lease_calls, r.admitted // chunk)
             tc.assertLess(r.lease_calls, r.admitted)  # chunk > 1 here
-        elif mode == 6:  # chunk=1: node == central bucket, lease per try
+        elif mode == 6:  # chunk=1: node == central bucket decisions.
+            # (Lease calls <= attempts now: rejections negative-cache
+            # the retry hint instead of hammering the centre.)
             rate, burst = rng.choice(RATES), rng.randint(1, 32)
             clock = FakeClock()
             store = CentralLeaseStore(rate, burst, clock=clock)
@@ -713,7 +728,7 @@ def leased_case(i):
                 attempts += 1
                 tc.assertEqual(node.allow(), model.allow(t), f"t={t}")
                 tc.assertEqual(node.stranded, 0)
-            tc.assertEqual(store.lease_calls, attempts)
+            tc.assertLessEqual(store.lease_calls, attempts)
             tc.assertEqual(node.admitted + node.rejected, attempts)
         elif mode == 7:  # chunk > burst / chunk > demand: stranded exact
             burst = rng.randint(1, 200)
@@ -726,8 +741,10 @@ def leased_case(i):
             tc.assertEqual(admitted, min(demand, burst))
             tc.assertEqual(store.granted_total, burst)  # one big lease
             tc.assertEqual(node.stranded, burst - admitted)
-            tc.assertEqual(store.lease_calls,
-                           1 + max(0, demand - burst))
+            # One big (partial) lease, then rejections are
+            # negative-cached from its retry hint: no second central
+            # call at all, let alone one per rejected request.
+            tc.assertEqual(store.lease_calls, 1)
         elif mode == 8:  # random interleaving + time/skew: invariants
             nodes_n = rng.randint(1, 8)
             chunk = rng.choice([1, 3, 10, 40])
