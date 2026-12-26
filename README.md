@@ -5,7 +5,7 @@
 **Do not check a central counter per request.** Edge nodes lease chunks of tokens from a central atomic store (Redis + Lua) and admit locally: total admissions never exceed the global limit, central load drops by the chunk size, and the only error is bounded under-admission, proved in the design doc.
 
 > **Proof, one command:** `cd prototype && python3 -m unittest test_rate_limiter test_rate_limiter_hardening test_option3_fuzz_10k`
-> → **10,875 tests pass** (stdlib only, seeded generated cases).
+> → **10,946 tests pass** (stdlib only, seeded generated cases).
 > Benchmark: `python3 benchmark_rate_limiter.py`
 
 By Akash Dudhbhate. This is Option 3 of the Rover system-design
@@ -32,6 +32,14 @@ One design per repository, not all in one.
 - `prototype/test_option3_fuzz_10k.py` — 10,000+ generated
   property/fuzz tests, seeded and deterministic.
 - `prototype/benchmark_rate_limiter.py` — benchmark.
+- `prototype/attack_scenarios.py` — 1,528 distinct combinatorial
+  attack scenarios (families × input/state/timing/concurrency/
+  failure), executed with invariant checks; catalog in
+  `ATTACK-SCENARIOS.md`. Counted separately from generated tests.
+- `prototype/benchmark_load.py` / `benchmark_state_store.py` —
+  load/latency-percentile and local SQLite state-store harnesses.
+- `TESTING.md` — company-style testing coverage matrix with
+  done / not-applicable / not-proven status per testing type.
 - `docs/` — documentation index, branching, project board, roadmap.
 
 ## Project
